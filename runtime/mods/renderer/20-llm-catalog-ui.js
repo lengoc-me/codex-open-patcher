@@ -4,13 +4,15 @@
   window.__LNC_CODEX_RENDERER_INITIALIZED__ = true;
 
   const GATEWAY_BASE = "http://127.0.0.1:18321";
-  const EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max"];
+  const EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
   const EFFORT_LABELS = {
     low: "Low",
     medium: "Medium",
     high: "High",
     xhigh: "Extra",
-    max: "Max"
+    max: "Max",
+    ultra: "Ultra",
+    persistent: "Persistent"
   };
   const EFFORT_DESCRIPTIONS = {
     none: "No reasoning steps for fastest responses",
@@ -18,7 +20,9 @@
     medium: "Balanced speed and reasoning depth for everyday tasks",
     high: "Greater reasoning depth for complex problems",
     xhigh: "Extra high reasoning depth for complex problems",
-    max: "Maximum reasoning depth for the hardest problems"
+    max: "Maximum reasoning depth for the hardest problems",
+    ultra: "Ultra reasoning depth for multi-step architectural tasks",
+    persistent: "Keep working autonomously on long-running tasks"
   };
   const TEMPLATE_OPTIONS = [
     { value: "gpt-6.1-sol", label: "Default Codex", menuLabel: "Default Codex (GPT 6.1 Sol)" },
@@ -2907,7 +2911,7 @@
           placement: "main",
           enabled: true,
           reasoningType: "Adaptive",
-          effortLevels: ["low", "medium", "high", "xhigh", "max"],
+          effortLevels: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
           contextWindow: ctxSpec.contextWindow,
           autoCompactLimit: ctxSpec.autoCompactLimit
         };

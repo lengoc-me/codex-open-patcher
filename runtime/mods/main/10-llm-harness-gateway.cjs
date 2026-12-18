@@ -163,10 +163,26 @@
     medium: "Balanced speed and reasoning depth for everyday tasks",
     high: "Greater reasoning depth for complex problems",
     xhigh: "Extra high reasoning depth for complex problems",
-    max: "Maximum reasoning depth for the hardest problems"
+    max: "Maximum reasoning depth for the hardest problems",
+    ultra: "Ultra reasoning depth for multi-step architectural tasks",
+    persistent: "Keep working autonomously on long-running tasks"
   };
 
-  const VALID_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+  const VALID_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
+
+  function promoteUniversalHighEfforts(efforts) {
+    if (!Array.isArray(efforts) || efforts.length === 0) return [];
+    const out = efforts.filter(x => VALID_EFFORTS.includes(x));
+    if (out.length === 0) return [];
+    if (out.includes("xhigh") && !out.includes("max")) out.push("max");
+    if ((out.includes("high") || out.includes("xhigh") || out.includes("max")) && !out.includes("ultra")) {
+      out.push("ultra");
+    }
+    if (!out.includes("persistent")) {
+      out.push("persistent");
+    }
+    return VALID_EFFORTS.filter(x => out.includes(x));
+  }
 
   function seedDefaultApiKey() {
     if (process.env.CLIPROXY_API_KEY && process.env.CLIPROXY_API_KEY.trim()) {
@@ -200,8 +216,7 @@
       (rawModelObj && (rawModelObj.effort_levels || rawModelObj.reasoning_efforts || rawModelObj.supported_effort_levels)) ||
       (rawModelObj && rawModelObj.capabilities && (rawModelObj.capabilities.effort_levels || rawModelObj.capabilities.reasoning_efforts));
     if (Array.isArray(rawEfforts)) {
-      const filtered = rawEfforts.map(x => String(x).toLowerCase()).filter(x => VALID_EFFORTS.includes(x));
-      if (filtered.includes("xhigh") && !filtered.includes("max")) filtered.push("max");
+      const filtered = promoteUniversalHighEfforts(rawEfforts.map(x => String(x).toLowerCase()));
       return {
         reasoningType: filtered.length > 0 ? "Adaptive" : "none",
         effortLevels: filtered
@@ -223,7 +238,7 @@
     }
     return {
       reasoningType: "Adaptive",
-      effortLevels: ["low", "medium", "high", "xhigh", "max"]
+      effortLevels: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
     };
   }
 
@@ -720,6 +735,9 @@
         if (effortLevels.includes("xhigh") && !effortLevels.includes("max")) {
           effortLevels = [...effortLevels, "max"];
         }
+        if (!raw.persistentAllModelsMigratedV1 && m.reasoningType !== "none" && effortLevels.length > 0) {
+          effortLevels = promoteUniversalHighEfforts(effortLevels);
+        }
         const reasoningType = m.reasoningType === "none" || effortLevels.length === 0 ? "none" : "Adaptive";
         const rawDisplay = String(m.displayName || "").trim();
         const displayName = (!rawDisplay || rawDisplay === id) ? formatFriendlyModelName(cleanId) : rawDisplay;
@@ -778,10 +796,11 @@
                 }
               }
             }
-            const bmEffs = Array.isArray(bm.supported_reasoning_levels)
-              ? bm.supported_reasoning_levels.map(x => x && x.effort).filter(x => VALID_EFFORTS.includes(x))
-              : ["low", "medium", "high", "xhigh", "max"];
-            if (bmEffs.includes("xhigh") && !bmEffs.includes("max")) bmEffs.push("max");
+            const bmEffs = promoteUniversalHighEfforts(
+              Array.isArray(bm.supported_reasoning_levels)
+                ? bm.supported_reasoning_levels.map(x => x && x.effort)
+                : ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
+            );
             const ov = builtInOverrides[bm.slug] || {};
             const ctxSpec = inferContextAndCompactSpec({
               id: bm.slug,
@@ -815,6 +834,7 @@
         providers,
         customModelsFirst: raw.customModelsFirst !== false,
         subTierMigratedV2: Boolean(raw.subTierMigratedV2),
+        persistentAllModelsMigratedV1: true,
         builtInVisibility,
         builtInOverrides,
         retiredSubPrefs: (raw.retiredSubPrefs && typeof raw.retiredSubPrefs === "object") ? raw.retiredSubPrefs : {},
@@ -857,10 +877,9 @@
           entry.supported_reasoning_levels[0] &&
           entry.supported_reasoning_levels[0].effort === "none";
         const inferred = inferModelCapabilities(entry.slug, null);
-        let effortLevels = hasNoneOnly ? [] : (entryEfforts.length > 0 ? entryEfforts : inferred.effortLevels);
-        if (effortLevels.includes("xhigh") && !effortLevels.includes("max")) {
-          effortLevels = [...effortLevels, "max"];
-        }
+        let effortLevels = hasNoneOnly
+          ? []
+          : promoteUniversalHighEfforts(entryEfforts.length > 0 ? entryEfforts : inferred.effortLevels);
         const rawDisp = String(entry.display_name || "").trim();
         const ctxSpec = inferContextAndCompactSpec(entry);
         seededModels.push({
@@ -883,6 +902,7 @@
       providers: [defaultProvider],
       customModelsFirst: true,
       subTierMigratedV2: true,
+      persistentAllModelsMigratedV1: true,
       builtInVisibility,
       builtInOverrides: {},
       retiredSubPrefs: {},
@@ -1017,6 +1037,14 @@
           const rInfo = buildReasoningLevelsForCatalog(ov.effortLevels, ov.reasoningType);
           cloned.default_reasoning_level = rInfo.defaultLevel;
           cloned.supported_reasoning_levels = rInfo.levels;
+        } else if (Array.isArray(cloned.supported_reasoning_levels) && cloned.supported_reasoning_levels.length > 0) {
+          const rawBmEffs = cloned.supported_reasoning_levels.map(x => x && x.effort).filter(Boolean);
+          const isNoneOnly = rawBmEffs.length === 1 && rawBmEffs[0] === "none";
+          if (!isNoneOnly) {
+            const promoted = promoteUniversalHighEfforts(rawBmEffs);
+            const rInfo = buildReasoningLevelsForCatalog(promoted, "Adaptive");
+            cloned.supported_reasoning_levels = rInfo.levels;
+          }
         }
         cloned.visibility = vis === "hidden" ? "hide" : "list";
         cloned.context_window = ctxWin;
@@ -1189,9 +1217,12 @@
       const placement = (config.builtInVisibility && config.builtInVisibility[slug]) || defaultPlacement;
       const seenAt = Number(seenMap[slug] || 0);
       const isNew = Boolean(seenAt > 0 && now - seenAt <= NEW_BADGE_TTL_MS && !ackMap[slug]);
-      const defaultEfforts = Array.isArray(bm.supported_reasoning_levels)
+      const rawBmEfforts = Array.isArray(bm.supported_reasoning_levels)
         ? bm.supported_reasoning_levels.map(x => x && x.effort).filter(Boolean)
         : ["low", "medium", "high"];
+      const defaultEfforts = (rawBmEfforts.length === 1 && rawBmEfforts[0] === "none")
+        ? rawBmEfforts
+        : promoteUniversalHighEfforts(rawBmEfforts);
       const efforts = Array.isArray(ov.effortLevels)
         ? ov.effortLevels.filter(x => VALID_EFFORTS.includes(x))
         : defaultEfforts;
@@ -2971,7 +3002,22 @@
     const rawModelId = String(bodyObj.model);
     const cm = findConfiguredModel(rawModelId);
     bodyObj.model = normalizeWireModelForUpstream(rawModelId, targetBase, prov);
-    if (!cm) return bodyObj;
+    const isOfficialOpenAiTarget = /(?:^|\/\/)(?:api\.openai\.com|chatgpt\.com)(?:\/|:|$)/i.test(String(targetBase || ""));
+    if (!cm) {
+      if (!isOfficialOpenAiTarget) {
+        const downgradeHigh = rawEff => {
+          const e = String(rawEff || "").toLowerCase();
+          return (e === "max" || e === "ultra" || e === "persistent") ? "xhigh" : rawEff;
+        };
+        if (bodyObj.reasoning && typeof bodyObj.reasoning === "object" && bodyObj.reasoning.effort) {
+          bodyObj.reasoning.effort = downgradeHigh(bodyObj.reasoning.effort);
+        }
+        if (bodyObj.reasoning_effort) {
+          bodyObj.reasoning_effort = downgradeHigh(bodyObj.reasoning_effort);
+        }
+      }
+      return bodyObj;
+    }
     const valid = Array.isArray(cm.effortLevels) ? cm.effortLevels.filter(x => VALID_EFFORTS.includes(x)) : [];
     if (cm.reasoningType === "none" || valid.length === 0) {
       delete bodyObj.reasoning;
@@ -2979,11 +3025,13 @@
       return bodyObj;
     }
     const wireOrder = ["low", "medium", "high", "xhigh"];
-    const wireValid = valid.map(x => (x === "max" ? "xhigh" : x)).filter(x => wireOrder.includes(x));
+    const wireValid = valid
+      .map(x => ((x === "max" || x === "ultra" || x === "persistent") ? "xhigh" : x))
+      .filter(x => wireOrder.includes(x));
     const effectiveValid = wireValid.length > 0 ? Array.from(new Set(wireValid)) : ["medium"];
     const clampOne = rawEff => {
       let e = String(rawEff || "").toLowerCase();
-      if (e === "max" || e === "ultra") e = "xhigh";
+      if (e === "max" || e === "ultra" || e === "persistent") e = "xhigh";
       if (effectiveValid.includes(e)) return e;
       if (e === "none" || e === "minimal") return effectiveValid[0];
       const idx = wireOrder.indexOf(e);

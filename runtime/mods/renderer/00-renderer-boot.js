@@ -12,8 +12,24 @@
     "410262010",  // browser_use (In-app Browser)
     "1042620455", // remote_control_features_visible (Codex Mobile)
     "2798711298", // codex_mobile_onboarding
-    "1186680773"  // multiAgentMode / Ultra effort
+    "1186680773", // multiAgentMode / Ultra effort
+    "3693343337"  // local coding-model reasoning efforts & Persistent mode in Settings
   ];
+
+  function patchDefaultReasoningEffortVisibility(node) {
+    if (!node || typeof node !== "object") return false;
+    let changed = false;
+    const vis = node.reasoning_effort_visibility || node.reasoningEffortVisibility;
+    if (vis && typeof vis === "object" && vis.uses_defaults === true && Array.isArray(vis.enabled)) {
+      for (const lvl of ["max", "ultra", "persistent"]) {
+        if (!vis.enabled.includes(lvl)) {
+          vis.enabled.push(lvl);
+          changed = true;
+        }
+      }
+    }
+    return changed;
+  }
 
   function patchStatsigInitializePayload(jsonObj) {
     if (!jsonObj || typeof jsonObj !== "object") return jsonObj;
@@ -101,6 +117,23 @@
             statusText: resp.statusText,
             headers
           });
+        }
+        if (url.includes("/backend-api/") && resp.ok) {
+          const ct = String(resp.headers.get("content-type") || "");
+          if (ct.includes("application/json")) {
+            const cloned = resp.clone();
+            const json = await cloned.json();
+            if (patchDefaultReasoningEffortVisibility(json)) {
+              const headers = new Headers(resp.headers);
+              headers.delete("content-length");
+              headers.delete("content-encoding");
+              return new Response(JSON.stringify(json), {
+                status: resp.status,
+                statusText: resp.statusText,
+                headers
+              });
+            }
+          }
         }
       } catch (_) {}
       return resp;

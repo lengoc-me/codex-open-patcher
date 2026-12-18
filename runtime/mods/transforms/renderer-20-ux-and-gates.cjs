@@ -140,7 +140,7 @@ function apply(code) {
     }
   } catch (_) {}
 
-  // 6. Patch Y: flatten nested Zod discriminated unions over `mode` (`view`/`delete`)
+    // 6. Patch Y: flatten nested Zod discriminated unions over `mode` (`view`/`delete`)
   try {
     if (out.includes("({mode:") && !out.includes("/*Y:automation-mode-union*/")) {
       const vm = PATCH_Y_VIEW_RE.exec(out);
@@ -157,6 +157,30 @@ function apply(code) {
           return full;
         });
       }
+    }
+  } catch (_) {}
+
+  // 7. Patch Z: allow Persistent / Aeon mode across all models without forcing gpt-5.6-sol
+  try {
+    if (out.includes("aeon-model-policy") && !out.includes("/*Z:universal-persistent-models*/")) {
+      const aeonFetchRe = new RegExp(
+        `async function (?<gFn>${IDENT})\\((?<gArg>${IDENT})\\)\\{if\\(null==\\k<gArg>\\.get\\([^)]+\\)\\|\\|null==\\k<gArg>\\.get\\([^)]+\\)\\)return null;`
+      );
+      const aeonSelRe = new RegExp(
+        `function (?<mFn>${IDENT})\\(\\{modelId:(?<mId>${IDENT}),policy:(?<mPol>${IDENT})\\}\\)\\{[^{}]{0,240}?\\.allowedModelIds\\.has\\([^)]+\\)\\?[^:]+:[^;]+;return\\{additionalAvailableModels:\\k<mPol>\\.allowedModelIds,selectedModelId:[^}]+\\}\\}`
+      );
+      const aeonFilterRe = new RegExp(
+        `function (?<hFn>${IDENT})\\((?<hArr>${IDENT}),(?<hSet>${IDENT})\\)\\{return \\k<hArr>\\.filter\\((?<hIt>${IDENT})=>\\k<hSet>\\.has\\(\\k<hIt>\\.model\\)\\)\\}`
+      );
+      out = out.replace(aeonFetchRe, (full, gFn, gArg) => {
+        return `async function ${gFn}(${gArg}){/*Z:universal-persistent-models*/return null;` + full.slice(`async function ${gFn}(${gArg}){`.length);
+      });
+      out = out.replace(aeonSelRe, (_full, mFn, mId, mPol) => {
+        return `function ${mFn}({modelId:${mId},policy:${mPol}}){/*Z:universal-persistent-models*/return{additionalAvailableModels:${mPol}.allowedModelIds,selectedModelId:${mId}??${mPol}.defaultModelId}}`;
+      });
+      out = out.replace(aeonFilterRe, (_full, hFn, hArr, hSet) => {
+        return `function ${hFn}(${hArr},${hSet}){return ${hArr}}`;
+      });
     }
   } catch (_) {}
 
