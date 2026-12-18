@@ -15,6 +15,8 @@ WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/auto-repatch
 class SidecarWorkflowDefaultsTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        if not WORKFLOW.exists():
+            raise unittest.SkipTest("Builder workflow not present in standalone open-core repo")
         cls.workflow = WORKFLOW.read_text(encoding="utf-8")
         cls.shell = shutil.which("pwsh")
         if not cls.shell:

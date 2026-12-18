@@ -15,7 +15,8 @@ from patch_codex_asar_composer_input_safety import (
 )
 
 
-SOURCE = (Path(__file__).parent / "fixtures/composer_261007.js").read_text(encoding="utf-8")
+FIXTURE_PATH = Path(__file__).parent / "fixtures/composer_261007.js"
+SOURCE = FIXTURE_PATH.read_text(encoding="utf-8") if FIXTURE_PATH.exists() else ""
 
 
 def runtime_assertions(source: str):
@@ -106,6 +107,7 @@ assert.deepEqual(app.state.inserted, ["literal_in_code\nnext"]);
         raise AssertionError(result.stderr or result.stdout)
 
 
+@unittest.skipUnless(FIXTURE_PATH.exists(), "Requires local composer_261007.js fixture")
 class ModernComposerTests(unittest.TestCase):
     def test_patch_and_idempotency(self):
         patched, changed = patch_text(SOURCE)
