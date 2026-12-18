@@ -34,22 +34,20 @@ const XVTR_EFFORT_FILTER_RE =
 const CONV_COLLAB_RE =
   /e\.latestCollaborationMode=o,e\.cwd=t\.cwd\?\?e\.cwd,(?<fn>[A-Za-z_$][A-Za-z0-9_$]*)\(e,l,o\.settings\.model\)\}/;
 
-// AppServerManager.sendRequest across 26.10xx, 26.1123, and 26.1209+:
+// AppServerManager.sendRequest across 26.10xx, 26.1123, 26.1209, and 26.1215+:
 // 26.1209: async sendRequest(e,t,n,r){this.assertActive();let i=id[e],a=i?.(this.isImplicitContextDisabled,t,this.settings.usesDesktopMcp?this.requestClient:void 0)??t,s=null==r?this.requestClient.sendRequest(e,a,n):this.requestClient.sendRequest(e,a,n,r),o=await s.catch(
+// 26.1215: async sendRequest(e,t,n,r){let i=this.prepareRequestParams(e,t),a=null==r?this.requestClient.sendRequest(e,i,n):this.requestClient.sendRequest(e,i,n,r),s=await a.catch(
 const SEND_REQUEST_261209_RE =
-  /async sendRequest\(e,t,n,r\)\{this\.assertActive\(\);(?<prep>let [A-Za-z_$][A-Za-z0-9_$]*=[A-Za-z_$][A-Za-z0-9_$]*\[e\],[A-Za-z_$][A-Za-z0-9_$]*=[^;]+?\?\?t,)(?<reqVar>[A-Za-z_$][A-Za-z0-9_$]*)=null==r\?this\.requestClient\.sendRequest\(e,(?<argVar>[A-Za-z_$][A-Za-z0-9_$]*),n\):this\.requestClient\.sendRequest\(e,\k<argVar>,n,r\),(?<outVar>[A-Za-z_$][A-Za-z0-9_$]*)=await \k<reqVar>\.catch\(/;
+  /async sendRequest\(e,t,n,r\)\{(?<assert>this\.assertActive\(\);)?(?<prep>let (?:[A-Za-z_$][A-Za-z0-9_$]*=this\.prepareRequestParams\(e,t\),|[A-Za-z_$][A-Za-z0-9_$]*=[A-Za-z_$][A-Za-z0-9_$]*\[e\],[A-Za-z_$][A-Za-z0-9_$]*=[^;]+?\?\?t,))(?<reqVar>[A-Za-z_$][A-Za-z0-9_$]*)=null==r\?this\.requestClient\.sendRequest\(e,(?<argVar>[A-Za-z_$][A-Za-z0-9_$]*),n\):this\.requestClient\.sendRequest\(e,\k<argVar>,n,r\),(?<outVar>[A-Za-z_$][A-Za-z0-9_$]*)=await \k<reqVar>\.catch\(/;
 
 const SEND_REQUEST_261123_OLD =
   "async sendRequest(e,t,n,r){this.assertActive();" +
   "let i=null==r?this.requestClient.sendRequest(e,t,n):this.requestClient.sendRequest(e,t,n,r)," +
   "a=await i.catch(";
 
-// Model Picker options loop across 26.1106..26.1123 AND 26.1209+ (`491653.07f6034960.js`)
-// 26.1209:
-// for(let e of tg.options)(null==e.group?ty:tM[e.group]).push(tk(e)); ...
-// function tk(e){return(0,l.jsx)(c.ms.Item,{...},e.id)}let tj=ty.splice(0,tg.defaultOption?.index??0);
+// Model Picker options loop across 26.1106..26.1123, 26.1209 (`491653.07f6034960.js`), AND 26.1215+ (`491653.ea8d524062.js`)
 const PICKER_261209_RE =
-  /function (?<itemFn>[A-Za-z_$][A-Za-z0-9_$]*)\((?<it>[A-Za-z_$][A-Za-z0-9_$]*)\)\{return\(0,(?<jsx>[A-Za-z_$][A-Za-z0-9_$]*)\.jsx\)\((?<menu>[A-Za-z_$][A-Za-z0-9_$]*\.[A-Za-z_$][A-Za-z0-9_$]*)\.Item,\{(?<itemBody>[\s\S]{0,1800}?)\},\k<it>\.id\)\}let (?<pre>[A-Za-z_$][A-Za-z0-9_$]*)=(?<main>[A-Za-z_$][A-Za-z0-9_$]*)\.splice\(0,(?<holder>[A-Za-z_$][A-Za-z0-9_$]*)\.defaultOption\?\.index\?\?0\);/;
+  /function (?<itemFn>[A-Za-z_$][A-Za-z0-9_$]*)\((?<it>[A-Za-z_$][A-Za-z0-9_$]*)\)\{(?<fnPrologue>(?:(?!function\b)[\s\S]){0,900}?)return\(0,(?<jsx>[A-Za-z_$][A-Za-z0-9_$]*)\.jsx\)\((?<menu>[A-Za-z_$][A-Za-z0-9_$]*\.[A-Za-z_$][A-Za-z0-9_$]*)\.Item,\{(?<itemBody>[\s\S]{0,1800}?)\},\k<it>\.id\)\}let (?<pre>[A-Za-z_$][A-Za-z0-9_$]*)=(?<main>[A-Za-z_$][A-Za-z0-9_$]*)\.splice\(0,(?<holder>[A-Za-z_$][A-Za-z0-9_$]*)\.defaultOption\?\.index\?\?0\);/;
 
 const PICKER_261106_RE =
   /for\(let (?<it>[A-Za-z_$][A-Za-z0-9_$]*) of\((?<main>[A-Za-z_$][A-Za-z0-9_$]*)=\[\],(?<older>[A-Za-z_$][A-Za-z0-9_$]*)=\[\],(?<holder>[A-Za-z_$][A-Za-z0-9_$]*)\.options\)\)\("older"===\k<it>\.group\?\k<older>:\k<main>\)\.push\((?<itemExpr>\(0,(?<jsx>[A-Za-z_$][A-Za-z0-9_$]*)\.jsx\)\((?<menu>[A-Za-z_$][A-Za-z0-9_$]*\.[A-Za-z_$][A-Za-z0-9_$]*)\.Item,\{[\s\S]{0,1600}?\},\k<it>\.id\))\);(?<pre>[A-Za-z_$][A-Za-z0-9_$]*)=\k<main>\.splice\(0,\k<holder>\.defaultOption\?\.index\?\?0\)/;
@@ -147,9 +145,10 @@ function apply(code) {
   try {
     if (out.includes("this.requestClient.sendRequest(") && !out.includes(SHARED_HOOK_MARKER)) {
       if (SEND_REQUEST_261209_RE.test(out)) {
-        out = out.replace(SEND_REQUEST_261209_RE, (_m, prep, reqVar, argVar, outVar) => {
+        out = out.replace(SEND_REQUEST_261209_RE, (...args) => {
+          const { assert: assertCall = "", prep, reqVar, argVar, outVar } = args[args.length - 1];
           return (
-            `async sendRequest(e,t,n,r){${SHARED_HOOK_MARKER}this.assertActive();` +
+            `async sendRequest(e,t,n,r){${SHARED_HOOK_MARKER}${assertCall}` +
             `typeof window<\`u\`&&(window.__LNC_CODEX_APP_SERVER_MANAGER__=this);` +
             `e===\`config/batchWrite\`&&typeof window<\`u\`&&window.__LNC_CODEX_REWRITE_BATCH_WRITE__&&(t=window.__LNC_CODEX_REWRITE_BATCH_WRITE__(t));` +
             `${prep}${reqVar}=(async()=>{let _r=await(null==r?this.requestClient.sendRequest(e,${argVar},n):this.requestClient.sendRequest(e,${argVar},n,r));` +
@@ -177,20 +176,20 @@ function apply(code) {
       if (PICKER_261209_RE.test(out)) {
         out = out.replace(
           PICKER_261209_RE,
-          (fullMatch, itemFn, it, jsx, menu, itemBody, pre, main, holder) => {
-            // Find the older/group buckets right above `function <itemFn>` so we don't render duplicates
+          (...args) => {
+            const { itemFn, it, fnPrologue = "", jsx, menu, itemBody, pre, main, holder } = args[args.length - 1];
             return (
-              `function ${itemFn}(${it}){return(0,${jsx}.jsx)(${menu}.Item,{${itemBody}},${it}.id)}` +
+              `function ${itemFn}(${it}){${fnPrologue}return(0,${jsx}.jsx)(${menu}.Item,{${itemBody}},${it}.id)}` +
               `let ${pre}=${PRIMARY_HOOK_MARKER}typeof window<\`u\`&&window.__LNC_CODEX_RENDER_PICKER_OPTIONS__` +
               `?(${main}=window.__LNC_CODEX_RENDER_PICKER_OPTIONS__(${holder}.options,${itemFn},${jsx},${menu}),[])` +
               `:${main}.splice(0,${holder}.defaultOption?.index??0);`
             );
           }
         );
-        // Also clear `older` bucket (`tC`) when custom picker renderer owns the full options list
+        // Also skip default group/pickerGroup bucketing when custom picker renderer owns the full options list
         out = out.replace(
-          /for\(let ([A-Za-z_$][A-Za-z0-9_$]*) of ([A-Za-z_$][A-Za-z0-9_$]*)\.options\)\(null==\1\.group\?([A-Za-z_$][A-Za-z0-9_$]*):([A-Za-z_$][A-Za-z0-9_$]*)\[\1\.group\]\)\.push\(([A-Za-z_$][A-Za-z0-9_$]*)\(\1\)\);/,
-          (mLoop, itVar, holderVar, mainArr, groupMap, fnVar) =>
+          /for\(let ([A-Za-z_$][A-Za-z0-9_$]*) of ([A-Za-z_$][A-Za-z0-9_$]*)\.options\)(?:\{[^{}]{0,260}?\.push\([A-Za-z_$][A-Za-z0-9_$]*\(\1\)\)\}|\(null==\1\.group\?[A-Za-z_$][A-Za-z0-9_$]*:[A-Za-z_$][A-Za-z0-9_$]*\[\1\.group\]\)\.push\([A-Za-z_$][A-Za-z0-9_$]*\(\1\)\);)/,
+          (mLoop) =>
             `if(!(typeof window<\`u\`&&window.__LNC_CODEX_RENDER_PICKER_OPTIONS__)){${mLoop}}`
         );
       } else if (PICKER_261106_RE.test(out)) {
