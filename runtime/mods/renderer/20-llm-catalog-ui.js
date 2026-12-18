@@ -161,6 +161,7 @@
         id.includes("minimax-m") ||
         id.includes("swe-2") ||
         id.includes("swe-1.7") ||
+        id.includes("qwen4") ||
         id.includes("qwen3.6") ||
         id.includes("hy3") ||
         id.includes("hy4") ||

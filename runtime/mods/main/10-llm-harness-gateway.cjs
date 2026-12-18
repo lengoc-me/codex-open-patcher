@@ -133,6 +133,7 @@
       gemini: "Gemini",
       qwen: "Qwen",
       qwen3: "Qwen 3",
+      qwen4: "Qwen 4",
       kimi: "Kimi",
       grok: "Grok",
       o1: "o1",
@@ -302,6 +303,7 @@
         id.includes("minimax-m") ||
         id.includes("swe-2") ||
         id.includes("swe-1.7") ||
+        id.includes("qwen4") ||
         id.includes("qwen3.6") ||
         id.includes("hy3") ||
         id.includes("hy4") ||
@@ -733,11 +735,12 @@
             }
           }
         }
+        const isLegacyQwen4DefaultCtx = cleanId.toLowerCase().includes("qwen4") && Number(m.contextWindow) === 128000;
         const ctxSpec = inferContextAndCompactSpec({
           ...m,
           id: cleanId,
-          contextWindow: Number(m.contextWindow) > 0 ? Number(m.contextWindow) : (cachedEntry && cachedEntry.contextWindow),
-          autoCompactLimit: Number(m.autoCompactLimit) > 0 ? Number(m.autoCompactLimit) : (cachedEntry && cachedEntry.autoCompactLimit)
+          contextWindow: (!isLegacyQwen4DefaultCtx && Number(m.contextWindow) > 0) ? Number(m.contextWindow) : (cachedEntry && cachedEntry.contextWindow),
+          autoCompactLimit: (!isLegacyQwen4DefaultCtx && Number(m.autoCompactLimit) > 0) ? Number(m.autoCompactLimit) : (cachedEntry && cachedEntry.autoCompactLimit)
         });
         return {
           id,
@@ -945,6 +948,15 @@
     return { defaultLevel, levels };
   }
 
+  function isOpenAiCodeModeNativeSlug(rawSlug) {
+    const bare = String(rawSlug || "")
+      .trim()
+      .replace(/^(?:cpa|openai|chatgpt|lnc)[:/]/i, "")
+      .toLowerCase();
+    if (!bare || bare.startsWith("gpt-oss")) return false;
+    return /^(?:gpt-(?:5\.6|6(?:\b|[.-])|reserve)|codex-auto-review)/i.test(bare);
+  }
+
   function syncCatalogToDisk() {
     try {
       const baselineModels = ensureBuiltinBaseline();
@@ -1040,6 +1052,13 @@
         cloned.supported_reasoning_levels = rInfo.levels;
         cloned.visibility = cm.placement === "hidden" ? "hide" : "list";
         cloned.prefer_websockets = false;
+        if (!CANONICAL_BUILTIN_SLUGS.has(cleanId) && !isOpenAiCodeModeNativeSlug(cleanId)) {
+          cloned.tool_mode = "direct";
+          cloned.apply_patch_tool_type = null;
+          cloned.node_repl_disabled = true;
+          cloned.supports_search_tool = false;
+          cloned.use_responses_lite = false;
+        }
         cloned.context_window = ctxWin;
         cloned.auto_compact_token_limit = compactLim;
         cloned.effective_context_window_percent = 100;
@@ -2070,6 +2089,172 @@
     return bodyObj;
   }
 
+  function countFlattenedResponsesTools(toolsArr) {
+    if (!Array.isArray(toolsArr)) return 0;
+    let total = 0;
+    for (const t of toolsArr) {
+      if (!t || typeof t !== "object") continue;
+      if (t.type === "namespace" && Array.isArray(t.tools)) total += t.tools.length;
+      else total += 1;
+    }
+    return total;
+  }
+
+  function collectActiveConversationToolHints(inputArr) {
+    const calledNames = new Set();
+    const calledNamespaces = new Set();
+    const textChunks = [];
+    if (Array.isArray(inputArr)) {
+      const recentStart = Math.max(0, inputArr.length - 24);
+      for (let i = 0; i < inputArr.length; i++) {
+        const item = inputArr[i];
+        if (!item || typeof item !== "object") continue;
+        if (item.type === "function_call") {
+          if (typeof item.name === "string" && item.name) calledNames.add(item.name.toLowerCase());
+          if (typeof item.namespace === "string" && item.namespace) calledNamespaces.add(item.namespace.toLowerCase());
+          continue;
+        }
+        if (i < recentStart) continue;
+        if (item.role === "developer" || item.role === "system") continue;
+        if (item.role === "user" || item.role === "assistant") {
+          if (typeof item.content === "string") {
+            if (!item.content.startsWith("<environment_context>")) textChunks.push(item.content.slice(0, 4000));
+          } else if (Array.isArray(item.content)) {
+            for (const part of item.content) {
+              if (part && typeof part.text === "string" && !part.text.startsWith("<environment_context>")) {
+                textChunks.push(part.text.slice(0, 4000));
+              }
+            }
+          }
+        } else if (item.type === "function_call_output" || item.type === "custom_tool_call_output") {
+          if (typeof item.output === "string") {
+            textChunks.push(item.output.slice(0, 3000));
+          } else if (Array.isArray(item.output)) {
+            for (const part of item.output) {
+              if (part && typeof part.text === "string") textChunks.push(part.text.slice(0, 2000));
+            }
+          }
+        }
+      }
+    }
+    const recentLower = textChunks.join("\n").slice(-24000).toLowerCase();
+    const wordSet = new Set(recentLower.split(/[^a-z0-9]+/).filter(w => w.length >= 3));
+    return { calledNames, calledNamespaces, recentLower, wordSet };
+  }
+
+  function pruneOversizedDirectTools(bodyObj, rawModelId) {
+    if (!bodyObj || typeof bodyObj !== "object" || !Array.isArray(bodyObj.tools) || bodyObj.tools.length <= 4) {
+      return bodyObj;
+    }
+    if (isOpenAiCodeModeNativeSlug(rawModelId || bodyObj.model)) {
+      return bodyObj;
+    }
+
+    const cm = findConfiguredModel(rawModelId || bodyObj.model);
+    const ctxWin = (cm && Number(cm.contextWindow) > 0)
+      ? Number(cm.contextWindow)
+      : inferContextAndCompactSpec(String(rawModelId || bodyObj.model || "")).contextWindow;
+    const maxToolBytes = Math.max(48000, Math.min(180000, Math.floor(ctxWin * 0.45)));
+    const maxToolCount = ctxWin >= 500000 ? 180 : 120;
+
+    let curBytes = Buffer.byteLength(JSON.stringify(bodyObj.tools), "utf8");
+    let curCount = countFlattenedResponsesTools(bodyObj.tools);
+    if (curBytes <= maxToolBytes && curCount <= maxToolCount) {
+      return bodyObj;
+    }
+
+    const hints = collectActiveConversationToolHints(bodyObj.input);
+    const GENERIC_SUBPREFIXES = new Set([
+      "ads", "app", "care", "crm", "doc", "docs", "file", "files", "game", "hub",
+      "lib", "library", "log", "mail", "map", "maps", "mcp", "net", "news", "note",
+      "ocr", "page", "pose", "repo", "run", "search", "site", "spend", "ssh",
+      "styles", "sync", "tab", "task", "test", "tool", "user", "web"
+    ]);
+
+    const nextTools = [];
+    for (const t of bodyObj.tools) {
+      if (!t || typeof t !== "object") continue;
+      if (t.type === "web_search") {
+        // Non-OpenAI direct-tool endpoints do not execute OpenAI's proprietary web_search object
+        continue;
+      }
+      if (t.type === "namespace" && typeof t.name === "string" && Array.isArray(t.tools)) {
+        const nsLow = t.name.toLowerCase();
+        const isMcpNs = nsLow.startsWith("mcp__");
+        const isCodexAppsInternal = nsLow.startsWith("mcp__codex_apps__");
+
+        if (isMcpNs && (t.tools.length > 35 || isCodexAppsInternal)) {
+          const nsExplicit = hints.calledNamespaces.has(nsLow) || hints.recentLower.includes(nsLow);
+          if (!nsExplicit) {
+            const matchedSubtools = t.tools.filter(st => {
+              if (!st || typeof st.name !== "string") return false;
+              const stLow = st.name.toLowerCase();
+              if (hints.calledNames.has(stLow) || hints.calledNames.has(nsLow + "__" + stLow)) return true;
+              if (hints.recentLower.includes(stLow)) return true;
+              const dblIdx = stLow.indexOf("__");
+              if (dblIdx > 1) {
+                const subPrefix = stLow.slice(0, dblIdx);
+                if (hints.recentLower.includes(subPrefix + "__")) return true;
+                const parts = subPrefix.split("_").filter(p => p.length >= 4);
+                if (!GENERIC_SUBPREFIXES.has(subPrefix) && hints.wordSet.has(subPrefix)) return true;
+                if (parts.length >= 2 && parts.every(p => hints.wordSet.has(p))) return true;
+              }
+              return false;
+            });
+            if (matchedSubtools.length === 0) {
+              continue;
+            }
+            if (matchedSubtools.length <= 64) {
+              nextTools.push({ ...t, tools: matchedSubtools });
+              continue;
+            }
+            nextTools.push({ ...t, tools: matchedSubtools.slice(0, 64) });
+            continue;
+          }
+        }
+      }
+      nextTools.push(t);
+    }
+
+    bodyObj.tools = nextTools;
+    curBytes = Buffer.byteLength(JSON.stringify(bodyObj.tools), "utf8");
+    curCount = countFlattenedResponsesTools(bodyObj.tools);
+    if (curBytes <= maxToolBytes && curCount <= maxToolCount) {
+      return bodyObj;
+    }
+
+    // Final budget pass: drop unreferenced optional mcp__* namespaces (largest first), keeping core tools + fff + relay
+    const PROTECTED_MCP_NS = new Set(["mcp__fff", "mcp__codex_desktop_relay", "mcp__codex_multi_provider"]);
+    const candidates = bodyObj.tools
+      .map((t, idx) => {
+        if (!t || t.type !== "namespace" || typeof t.name !== "string") return null;
+        const nsLow = t.name.toLowerCase();
+        if (!nsLow.startsWith("mcp__") || PROTECTED_MCP_NS.has(nsLow)) return null;
+        if (hints.calledNamespaces.has(nsLow)) return null;
+        const shortBase = nsLow.replace(/^mcp__/, "");
+        const referenced = hints.recentLower.includes(nsLow) || (!GENERIC_SUBPREFIXES.has(shortBase) && hints.wordSet.has(shortBase));
+        if (referenced) return null;
+        const bytes = Buffer.byteLength(JSON.stringify(t), "utf8");
+        const count = Array.isArray(t.tools) ? t.tools.length : 1;
+        const rank = nsLow.startsWith("mcp__codex_apps__") ? 0 : 1;
+        return { idx, bytes, count, rank };
+      })
+      .filter(Boolean)
+      .sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : b.bytes - a.bytes));
+
+    const dropIdx = new Set();
+    for (const c of candidates) {
+      if (curBytes <= maxToolBytes && curCount <= maxToolCount) break;
+      dropIdx.add(c.idx);
+      curBytes -= c.bytes;
+      curCount -= c.count;
+    }
+    if (dropIdx.size > 0) {
+      bodyObj.tools = bodyObj.tools.filter((_t, idx) => !dropIdx.has(idx));
+    }
+    return bodyObj;
+  }
+
   const WIRE_CPA_TID_RE = /\bcpa_tid_v1_[A-Za-z0-9_-]{54,}\b/g;
   const WIRE_CALL_ID_PROP_RE = /("(?:call_id|tool_call_id)"\s*:\s*")([^"\\]{65,})(")/g;
   const WIRE_CPA_ITEM_ID_PROP_RE = /("(?:id|item_id)"\s*:\s*")(cpa_tid_v1_[A-Za-z0-9_-]+|call_[A-Za-z0-9_-]{60,})(")/g;
@@ -2080,6 +2265,536 @@
     out = out.replace(WIRE_CPA_ITEM_ID_PROP_RE, (_m, p1, val, p3) => p1 + mapOversizedItemId(val) + p3);
     out = out.replace(WIRE_CPA_TID_RE, m => mapOversizedCallId(m));
     return out;
+  }
+
+  function buildResponsesToolRescueContext(bodyObj) {
+    if (!bodyObj || typeof bodyObj !== "object" || !Array.isArray(bodyObj.tools) || bodyObj.tools.length === 0) {
+      return null;
+    }
+    const fnMap = new Map();
+    const fnLowerMap = new Map();
+    let hasCustomExec = false;
+    const registerFn = (alias, entry) => {
+      if (!alias) return;
+      if (!fnMap.has(alias)) fnMap.set(alias, entry);
+      const low = alias.toLowerCase();
+      if (!fnLowerMap.has(low)) fnLowerMap.set(low, entry);
+    };
+    for (const t of bodyObj.tools) {
+      if (!t || typeof t !== "object") continue;
+      if (t.type === "custom" && t.name === "exec") {
+        hasCustomExec = true;
+      } else if ((t.type === "function" || !t.type) && typeof t.name === "string" && t.name) {
+        registerFn(t.name, {
+          wireName: t.name,
+          wireNamespace: null,
+          schema: t.parameters || t.input_schema || null
+        });
+      } else if (t.type === "namespace" && typeof t.name === "string" && t.name && Array.isArray(t.tools)) {
+        for (const st of t.tools) {
+          if (!st || typeof st !== "object" || typeof st.name !== "string" || !st.name) continue;
+          const entry = {
+            wireName: st.name,
+            wireNamespace: t.name,
+            schema: st.parameters || st.input_schema || null
+          };
+          registerFn(t.name + "__" + st.name, entry);
+          registerFn(t.name + "." + st.name, entry);
+          registerFn(st.name, entry);
+        }
+      }
+    }
+    if (fnMap.size === 0 && !hasCustomExec) return null;
+    return { fnMap, fnLowerMap, hasCustomExec };
+  }
+
+  function coerceXmlToolParamValue(paramKey, rawStr, fnSchema) {
+    const propSchema =
+      fnSchema &&
+      fnSchema.properties &&
+      typeof fnSchema.properties === "object" &&
+      fnSchema.properties[paramKey]
+        ? fnSchema.properties[paramKey]
+        : null;
+    let allowedTypes = [];
+    if (propSchema) {
+      if (typeof propSchema.type === "string") allowedTypes = [propSchema.type];
+      else if (Array.isArray(propSchema.type)) allowedTypes = propSchema.type.slice();
+      else if (Array.isArray(propSchema.anyOf)) {
+        allowedTypes = propSchema.anyOf.map(x => x && x.type).filter(Boolean);
+      }
+    }
+    const trimmed = rawStr.trim();
+    const keyLow = String(paramKey || "").toLowerCase();
+    const wantsBool = allowedTypes.includes("boolean") || (!propSchema && (keyLow === "tty" || keyLow === "login"));
+    const wantsNum =
+      allowedTypes.includes("integer") ||
+      allowedTypes.includes("number") ||
+      (!propSchema &&
+        (keyLow === "yield_time_ms" ||
+          keyLow === "max_output_tokens" ||
+          keyLow === "session_id" ||
+          keyLow === "timeout" ||
+          keyLow === "timeout_ms" ||
+          keyLow === "limit" ||
+          keyLow === "offset"));
+    const wantsJsonStruct =
+      allowedTypes.includes("object") ||
+      allowedTypes.includes("array") ||
+      (!propSchema &&
+        keyLow !== "cmd" &&
+        keyLow !== "command" &&
+        keyLow !== "chars" &&
+        keyLow !== "patch" &&
+        keyLow !== "input" &&
+        keyLow !== "code" &&
+        keyLow !== "script" &&
+        keyLow !== "text" &&
+        keyLow !== "content");
+
+    if (wantsBool && /^(?:true|false)$/i.test(trimmed)) {
+      return trimmed.toLowerCase() === "true";
+    }
+    if (wantsNum && /^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+      const n = Number(trimmed);
+      if (Number.isFinite(n)) return n;
+    }
+    if (
+      wantsJsonStruct &&
+      ((trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+        (trimmed.startsWith("[") && trimmed.endsWith("]")))
+    ) {
+      try {
+        return JSON.parse(trimmed);
+      } catch (_) {}
+    }
+    return rawStr;
+  }
+
+  function isOffsetInsideMarkdownFence(text, offset) {
+    if (!text || offset <= 0) return false;
+    let fenceCount = 0;
+    let idx = 0;
+    while (idx < offset) {
+      const found = text.indexOf("```", idx);
+      if (found === -1 || found >= offset) break;
+      fenceCount++;
+      idx = found + 3;
+    }
+    return (fenceCount % 2) === 1;
+  }
+
+  function buildRescuedResponsesToolItems(parsedCalls, toolCtx) {
+    const out = [];
+    const directCalls = [];
+    const execCalls = [];
+    for (const c of parsedCalls) {
+      if (c.fnEntry) directCalls.push(c);
+      else if (toolCtx && toolCtx.hasCustomExec) execCalls.push(c);
+    }
+    for (const c of directCalls) {
+      const shortHex = crypto.randomBytes(9).toString("hex");
+      const callId = "call_xml_" + shortHex;
+      const item = {
+        id: "fc_xml_" + shortHex,
+        type: "function_call",
+        status: "completed",
+        call_id: callId,
+        name: c.fnEntry.wireName,
+        arguments: JSON.stringify(c.args || {})
+      };
+      if (c.fnEntry.wireNamespace) item.namespace = c.fnEntry.wireNamespace;
+      out.push(item);
+    }
+    if (execCalls.length > 0) {
+      const shortHex = crypto.randomBytes(9).toString("hex");
+      const callId = "call_xml_" + shortHex;
+      const jsLines = [];
+      execCalls.forEach((c, idx) => {
+        const safeFn = String(c.rawName || "").replace(/\./g, "__");
+        jsLines.push(`const __r${idx} = await tools[${JSON.stringify(safeFn)}](${JSON.stringify(c.args || {})});`);
+        jsLines.push(`text(typeof __r${idx} === "string" ? __r${idx} : JSON.stringify(__r${idx}, null, 2));`);
+      });
+      out.push({
+        id: "ctc_xml_" + shortHex,
+        type: "custom_tool_call",
+        status: "completed",
+        call_id: callId,
+        name: "exec",
+        input: jsLines.join("\n")
+      });
+    }
+    return out;
+  }
+
+  function extractXmlToolCallsFromText(rawText, toolCtx) {
+    if (!toolCtx || typeof rawText !== "string") return null;
+    if (rawText.indexOf("<tool_call") === -1 || rawText.indexOf("</tool_call>") === -1) return null;
+
+    const blockRe = /<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/g;
+    const parsedCalls = [];
+    const stripRanges = [];
+    let match;
+    while ((match = blockRe.exec(rawText)) !== null) {
+      const startIdx = match.index;
+      const endIdx = startIdx + match[0].length;
+      if (isOffsetInsideMarkdownFence(rawText, startIdx)) continue;
+
+      const inner = match[1] || "";
+      const blockCalls = [];
+
+      if (inner.indexOf("<function=") !== -1) {
+        const fnRe = /<function=([A-Za-z0-9_.:/-]+)>([\s\S]*?)(?:<\/function>|$)/g;
+        let fm;
+        while ((fm = fnRe.exec(inner)) !== null) {
+          const fnRawName = fm[1].trim();
+          const fnEntry = toolCtx.fnMap.get(fnRawName) || toolCtx.fnLowerMap.get(fnRawName.toLowerCase()) || null;
+          if (!fnEntry && !toolCtx.hasCustomExec) continue;
+          const paramBody = fm[2] || "";
+          const args = {};
+          const paramRe = /<parameter=([A-Za-z0-9_.:/-]+)>([\s\S]*?)<\/parameter>/g;
+          let pm;
+          while ((pm = paramRe.exec(paramBody)) !== null) {
+            const pKey = pm[1].trim();
+            const pVal = (pm[2] || "").replace(/^\r?\n/, "").replace(/\r?\n$/, "");
+            args[pKey] = coerceXmlToolParamValue(pKey, pVal, fnEntry && fnEntry.schema);
+          }
+          blockCalls.push({ rawName: fnRawName, fnEntry, args });
+        }
+      } else if (inner.trim().startsWith("{")) {
+        try {
+          const parsed = JSON.parse(inner.trim());
+          if (parsed && typeof parsed.name === "string" && parsed.name.trim()) {
+            const fnRawName = parsed.name.trim();
+            const fnEntry = toolCtx.fnMap.get(fnRawName) || toolCtx.fnLowerMap.get(fnRawName.toLowerCase()) || null;
+            if (fnEntry || toolCtx.hasCustomExec) {
+              let args = parsed.arguments !== undefined ? parsed.arguments : (parsed.parameters || {});
+              if (typeof args === "string") {
+                try { args = JSON.parse(args); } catch (_) {}
+              }
+              blockCalls.push({
+                rawName: fnRawName,
+                fnEntry,
+                args: args && typeof args === "object" && !Array.isArray(args) ? args : {}
+              });
+            }
+          }
+        } catch (_) {}
+      }
+
+      if (blockCalls.length > 0) {
+        parsedCalls.push(...blockCalls);
+        stripRanges.push([startIdx, endIdx]);
+      }
+    }
+
+    if (parsedCalls.length === 0) return null;
+    const toolItems = buildRescuedResponsesToolItems(parsedCalls, toolCtx);
+    if (toolItems.length === 0) return null;
+
+    let cleanText = "";
+    let cursor = 0;
+    for (const [s, e] of stripRanges) {
+      cleanText += rawText.slice(cursor, s);
+      cursor = e;
+    }
+    cleanText += rawText.slice(cursor);
+    cleanText = cleanText.replace(/[ \t]+\r?\n/g, "\n").trimEnd();
+
+    return { cleanText, toolItems };
+  }
+
+  function rescueLeakedXmlToolCallsInResponseObj(respObj, toolCtx, preRescuedByItemId) {
+    if (!toolCtx || !respObj || typeof respObj !== "object" || !Array.isArray(respObj.output)) {
+      return false;
+    }
+    let changed = false;
+    const nextOutput = [];
+    for (const item of respObj.output) {
+      if (item && item.type === "message" && item.role === "assistant" && Array.isArray(item.content)) {
+        let rescued = preRescuedByItemId && item.id ? preRescuedByItemId.get(String(item.id)) : null;
+        if (!rescued) {
+          const fullTxt = item.content
+            .map(p => (p && typeof p.text === "string" ? p.text : ""))
+            .join("");
+          rescued = extractXmlToolCallsFromText(fullTxt, toolCtx);
+        }
+        if (rescued && rescued.toolItems.length > 0) {
+          changed = true;
+          if (rescued.cleanText.trim().length > 0) {
+            nextOutput.push({
+              ...item,
+              content: [{ type: "output_text", text: rescued.cleanText, annotations: [] }]
+            });
+          }
+          nextOutput.push(...rescued.toolItems);
+          continue;
+        }
+      }
+      nextOutput.push(item);
+    }
+    if (changed) {
+      respObj.output = nextOutput;
+    }
+    return changed;
+  }
+
+  function createResponsesSseToolRescueTransformer(toolCtx) {
+    let buffer = "";
+    let outputIndexShift = 0;
+    const accumTextByItem = new Map();
+    const emittedLenByItem = new Map();
+    const heldTailByItem = new Map();
+    const suppressingItems = new Set();
+    const rescuedByItemId = new Map();
+    const TAG_PROBE = "<tool_call>";
+
+    const formatFrame = (eventType, payloadObj, useEventHeader) => {
+      const jsonStr = JSON.stringify(payloadObj);
+      return (useEventHeader && eventType ? "event: " + eventType + "\n" : "") + "data: " + jsonStr + "\n\n";
+    };
+
+    const findTrailingTagPrefixLen = str => {
+      const maxK = Math.min(TAG_PROBE.length - 1, str.length);
+      for (let k = maxK; k >= 1; k--) {
+        if (TAG_PROBE.startsWith(str.slice(-k))) return k;
+      }
+      return 0;
+    };
+
+    const processFrame = rawFrame => {
+      if (!rawFrame || !rawFrame.trim()) return rawFrame ? rawFrame + "\n\n" : "";
+      const lines = rawFrame.split("\n");
+      let hasEventHeader = false;
+      let eventHeaderVal = "";
+      const dataLines = [];
+      for (const ln of lines) {
+        if (ln.startsWith("event:")) {
+          hasEventHeader = true;
+          eventHeaderVal = ln.slice(6).trim();
+        } else if (ln.startsWith("data:")) {
+          dataLines.push(ln.slice(5).trimStart());
+        }
+      }
+      if (dataLines.length === 0) return rawFrame + "\n\n";
+      const dataStr = dataLines.join("\n");
+      if (!dataStr || dataStr === "[DONE]" || dataStr[0] !== "{") {
+        return rawFrame + "\n\n";
+      }
+
+      let ev;
+      try {
+        ev = JSON.parse(dataStr);
+      } catch (_) {
+        return rawFrame + "\n\n";
+      }
+      if (!ev || typeof ev !== "object") return rawFrame + "\n\n";
+      const evType = String(ev.type || eventHeaderVal || "");
+
+      if (evType === "response.output_text.delta") {
+        const itemId = String(ev.item_id || "default");
+        const deltaStr = String(ev.delta || "");
+        const prevAccum = accumTextByItem.get(itemId) || "";
+        const nextAccum = prevAccum + deltaStr;
+        accumTextByItem.set(itemId, nextAccum);
+
+        if (suppressingItems.has(itemId)) {
+          return "";
+        }
+
+        const combined = (heldTailByItem.get(itemId) || "") + deltaStr;
+        const tagIdx = combined.indexOf("<tool_call");
+        if (tagIdx !== -1 && (combined.includes("<tool_call>") || combined.includes("<tool_call\n") || combined.includes("<tool_call\r") || combined.includes("<tool_call "))) {
+          const absOffset = nextAccum.length - combined.length + tagIdx;
+          if (!isOffsetInsideMarkdownFence(nextAccum, absOffset)) {
+            heldTailByItem.delete(itemId);
+            suppressingItems.add(itemId);
+            const before = combined.slice(0, tagIdx);
+            if (before.length > 0) {
+              emittedLenByItem.set(itemId, (emittedLenByItem.get(itemId) || 0) + before.length);
+              const outEv = { ...ev, delta: before };
+              if (outputIndexShift !== 0 && typeof outEv.output_index === "number") outEv.output_index += outputIndexShift;
+              return formatFrame(evType, outEv, hasEventHeader);
+            }
+            return "";
+          }
+        }
+
+        const tailK = findTrailingTagPrefixLen(combined);
+        if (tailK > 0) {
+          heldTailByItem.set(itemId, combined.slice(-tailK));
+          const emitNow = combined.slice(0, -tailK);
+          if (emitNow.length > 0) {
+            emittedLenByItem.set(itemId, (emittedLenByItem.get(itemId) || 0) + emitNow.length);
+            const outEv = { ...ev, delta: emitNow };
+            if (outputIndexShift !== 0 && typeof outEv.output_index === "number") outEv.output_index += outputIndexShift;
+            return formatFrame(evType, outEv, hasEventHeader);
+          }
+          return "";
+        }
+
+        if (heldTailByItem.has(itemId)) {
+          heldTailByItem.delete(itemId);
+          emittedLenByItem.set(itemId, (emittedLenByItem.get(itemId) || 0) + combined.length);
+          const outEv = { ...ev, delta: combined };
+          if (outputIndexShift !== 0 && typeof outEv.output_index === "number") outEv.output_index += outputIndexShift;
+          return formatFrame(evType, outEv, hasEventHeader);
+        }
+
+        emittedLenByItem.set(itemId, (emittedLenByItem.get(itemId) || 0) + deltaStr.length);
+        if (outputIndexShift !== 0 && typeof ev.output_index === "number") {
+          return formatFrame(evType, { ...ev, output_index: ev.output_index + outputIndexShift }, hasEventHeader);
+        }
+        return rawFrame + "\n\n";
+      }
+
+      if (evType === "response.output_text.done" || evType === "response.content_part.done") {
+        const itemId = String(ev.item_id || "default");
+        let prefixFrames = "";
+        if (!suppressingItems.has(itemId) && heldTailByItem.has(itemId)) {
+          const tail = heldTailByItem.get(itemId) || "";
+          heldTailByItem.delete(itemId);
+          if (tail.length > 0) {
+            emittedLenByItem.set(itemId, (emittedLenByItem.get(itemId) || 0) + tail.length);
+            const dEv = {
+              type: "response.output_text.delta",
+              item_id: ev.item_id,
+              output_index: typeof ev.output_index === "number" ? ev.output_index + outputIndexShift : 0,
+              content_index: typeof ev.content_index === "number" ? ev.content_index : 0,
+              delta: tail
+            };
+            prefixFrames += formatFrame("response.output_text.delta", dEv, hasEventHeader);
+          }
+        }
+
+        const fullTxt =
+          typeof ev.text === "string"
+            ? ev.text
+            : ev.part && typeof ev.part.text === "string"
+              ? ev.part.text
+              : accumTextByItem.get(itemId) || "";
+
+        let rescued = rescuedByItemId.get(itemId) || null;
+        if (!rescued && (suppressingItems.has(itemId) || fullTxt.indexOf("<tool_call") !== -1)) {
+          rescued = extractXmlToolCallsFromText(fullTxt, toolCtx);
+          if (rescued) {
+            rescuedByItemId.set(itemId, rescued);
+          } else if (suppressingItems.has(itemId)) {
+            suppressingItems.delete(itemId);
+            const alreadyEmitted = emittedLenByItem.get(itemId) || 0;
+            const missingTail = fullTxt.slice(alreadyEmitted);
+            if (missingTail.length > 0) {
+              emittedLenByItem.set(itemId, fullTxt.length);
+              const dEv = {
+                type: "response.output_text.delta",
+                item_id: ev.item_id,
+                output_index: typeof ev.output_index === "number" ? ev.output_index + outputIndexShift : 0,
+                content_index: typeof ev.content_index === "number" ? ev.content_index : 0,
+                delta: missingTail
+              };
+              prefixFrames += formatFrame("response.output_text.delta", dEv, hasEventHeader);
+            }
+          }
+        }
+
+        if (rescued) {
+          if (rescued.cleanText.trim().length === 0) {
+            return prefixFrames;
+          }
+          const outEv = { ...ev };
+          if (outputIndexShift !== 0 && typeof outEv.output_index === "number") outEv.output_index += outputIndexShift;
+          if (typeof outEv.text === "string") outEv.text = rescued.cleanText;
+          if (outEv.part && typeof outEv.part === "object") {
+            outEv.part = { ...outEv.part, text: rescued.cleanText };
+          }
+          return prefixFrames + formatFrame(evType, outEv, hasEventHeader);
+        }
+
+        if (outputIndexShift !== 0 && typeof ev.output_index === "number") {
+          return prefixFrames + formatFrame(evType, { ...ev, output_index: ev.output_index + outputIndexShift }, hasEventHeader);
+        }
+        return prefixFrames + rawFrame + "\n\n";
+      }
+
+      if (evType === "response.output_item.done" && ev.item && ev.item.type === "message" && ev.item.role === "assistant") {
+        const itemId = String(ev.item.id || "default");
+        const contentTxt = Array.isArray(ev.item.content)
+          ? ev.item.content.map(p => (p && typeof p.text === "string" ? p.text : "")).join("")
+          : "";
+        const fullTxt = contentTxt || accumTextByItem.get(itemId) || "";
+
+        let rescued = rescuedByItemId.get(itemId) || null;
+        if (!rescued && (suppressingItems.has(itemId) || fullTxt.indexOf("<tool_call") !== -1)) {
+          rescued = extractXmlToolCallsFromText(fullTxt, toolCtx);
+          if (rescued) rescuedByItemId.set(itemId, rescued);
+        }
+
+        if (rescued && rescued.toolItems.length > 0) {
+          let curOutIdx = typeof ev.output_index === "number" ? ev.output_index + outputIndexShift : 0;
+          const frames = [];
+          if (rescued.cleanText.trim().length > 0) {
+            const cleanItem = {
+              ...ev.item,
+              content: [{ type: "output_text", text: rescued.cleanText, annotations: [] }]
+            };
+            frames.push(formatFrame("response.output_item.done", { ...ev, output_index: curOutIdx, item: cleanItem }, hasEventHeader));
+            curOutIdx++;
+          } else {
+            outputIndexShift -= 1;
+          }
+          for (const tItem of rescued.toolItems) {
+            frames.push(
+              formatFrame(
+                "response.output_item.added",
+                { type: "response.output_item.added", output_index: curOutIdx, item: tItem },
+                hasEventHeader
+              )
+            );
+            frames.push(
+              formatFrame(
+                "response.output_item.done",
+                { type: "response.output_item.done", output_index: curOutIdx, item: tItem },
+                hasEventHeader
+              )
+            );
+            curOutIdx++;
+            outputIndexShift += 1;
+          }
+          return frames.join("");
+        }
+      }
+
+      if (evType === "response.completed" && ev.response && typeof ev.response === "object") {
+        if (rescueLeakedXmlToolCallsInResponseObj(ev.response, toolCtx, rescuedByItemId)) {
+          return formatFrame(evType, ev, hasEventHeader);
+        }
+      }
+
+      if (outputIndexShift !== 0 && typeof ev.output_index === "number") {
+        return formatFrame(evType, { ...ev, output_index: ev.output_index + outputIndexShift }, hasEventHeader);
+      }
+      return rawFrame + "\n\n";
+    };
+
+    return {
+      push(chunkStr) {
+        buffer += chunkStr.replace(/\r\n/g, "\n");
+        let out = "";
+        let sepIdx;
+        while ((sepIdx = buffer.indexOf("\n\n")) !== -1) {
+          const frame = buffer.slice(0, sepIdx);
+          buffer = buffer.slice(sepIdx + 2);
+          out += processFrame(frame);
+        }
+        return out;
+      },
+      flush() {
+        if (!buffer) return "";
+        const rem = buffer;
+        buffer = "";
+        return processFrame(rem);
+      }
+    };
   }
 
   const rolloutScanOffsets = new Map();
@@ -2461,11 +3176,15 @@
         const prov = resolveProviderForModel(initialModelId);
         const targetBase = resolveUpstreamBaseUrl(prov);
         let outBody = rawBody;
+        const responsesToolRescueCtx = pathname === "/v1/responses" ? buildResponsesToolRescueContext(bodyObj) : null;
         if (bodyObj) {
           try {
             clampRequestEffort(bodyObj, targetBase, prov);
             recoverUnpairedFunctionCallOutputs(bodyObj);
             sanitizeRequestCallIds(bodyObj);
+            if (pathname === "/v1/responses") {
+              pruneOversizedDirectTools(bodyObj, initialModelId);
+            }
             pruneOversizedRequestImages(bodyObj);
             outBody = Buffer.from(JSON.stringify(bodyObj), "utf8");
           } catch (_) {}
@@ -2540,6 +3259,22 @@
                 const respHeaders = { ...proxyRes.headers };
                 delete respHeaders["content-length"];
                 res.writeHead(status, respHeaders);
+                if (responsesToolRescueCtx && status >= 200 && status < 300) {
+                  const sseRescue = createResponsesSseToolRescueTransformer(responsesToolRescueCtx);
+                  proxyRes.on("data", chunk => {
+                    const transformed = sseRescue.push(chunk.toString("utf8"));
+                    if (transformed) res.write(sanitizeWireTextCallIds(transformed));
+                  });
+                  proxyRes.on("end", () => {
+                    const tail = sseRescue.flush();
+                    if (tail) res.write(sanitizeWireTextCallIds(tail));
+                    res.end();
+                  });
+                  proxyRes.on("error", () => {
+                    try { res.end(); } catch (_) {}
+                  });
+                  return;
+                }
                 let remainder = "";
                 proxyRes.on("data", chunk => {
                   remainder += chunk.toString("utf8");
@@ -2576,7 +3311,16 @@
                     ok: status >= 200 && status < 400,
                     note: attempt > 0 ? "Recovered after " + attempt + " retry" : ""
                   });
-                  const sanitizedTxt = sanitizeWireTextCallIds(rawTxt);
+                  let finalJsonTxt = rawTxt;
+                  if (responsesToolRescueCtx && status >= 200 && status < 300 && rawTxt.indexOf("<tool_call") !== -1) {
+                    try {
+                      const parsedResp = JSON.parse(rawTxt);
+                      if (rescueLeakedXmlToolCallsInResponseObj(parsedResp, responsesToolRescueCtx, null)) {
+                        finalJsonTxt = JSON.stringify(parsedResp);
+                      }
+                    } catch (_) {}
+                  }
+                  const sanitizedTxt = sanitizeWireTextCallIds(finalJsonTxt);
                   const outBuf = Buffer.from(sanitizedTxt, "utf8");
                   const respHeaders = { ...proxyRes.headers };
                   delete respHeaders["transfer-encoding"];
