@@ -1,0 +1,82 @@
+{
+  "schemaVersion": 1,
+  "app": "codex-desktop",
+  "version": "1.2.0",
+  "description": "LNC External Plugin & Mod Suite for Codex Desktop (loaded via Layer 0 Core Hook; overridable in ~/.codex/mods/)",
+  "mainMods": [
+    {
+      "id": "protocol-mod-host",
+      "file": "main/01-protocol-mod-host.cjs",
+      "roles": [
+        "main"
+      ],
+      "failOpen": true,
+      "description": "Intercepts app://-/ protocol to disable stale codeCache, serve /__lnc_mods__/* under 'self' CSP, inject renderer boot scripts, and run SHA256-cached fail-open chunk transforms."
+    },
+    {
+      "id": "llm-harness-gateway",
+      "file": "main/10-llm-harness-gateway.cjs",
+      "roles": [
+        "main"
+      ],
+      "failOpen": true,
+      "description": "Multi-Provider LLM Gateway (127.0.0.1:18321), CPA /v1 + /v1beta Single Source of Truth, <=64-char call_id clamping, >7 MB earlier-image pruning, non-retryable 413 guard, and rollout JSONL repair."
+    },
+    {
+      "id": "ws-and-plugin-hygiene",
+      "file": "main/20-ws-and-plugin-hygiene.cjs",
+      "roles": [
+        "main",
+        "utility"
+      ],
+      "failOpen": true,
+      "description": "Heals %40-escaped bundled resource folders (plugins, cua_node, app.asar.unpacked) and guards codex.exe app-server CLI flag compatibility across main and utility hosts."
+    }
+  ],
+  "rendererMods": [
+    {
+      "id": "renderer-boot",
+      "file": "renderer/00-renderer-boot.js",
+      "inject": "head-sync",
+      "failOpen": true,
+      "description": "Early pre-module bootstrap: Statsig /v1/initialize + IndexedDB feature-gate unlocker (Computer Use, Mobile, Ultra) and global mod registry."
+    },
+    {
+      "id": "composer-paste-safety",
+      "file": "renderer/10-statsig-and-composer.js",
+      "inject": "head-sync",
+      "failOpen": true,
+      "description": "DOM capture literal Markdown paste & 250ms duplicate-paste guard for ProseMirror composer (zero-regex replacement for Patch U)."
+    },
+    {
+      "id": "llm-catalog-ui",
+      "file": "renderer/20-llm-catalog-ui.js",
+      "inject": "head-defer",
+      "failOpen": true,
+      "description": "Settings LLM Providers & Unified Model Catalog UI, Composer More models flyout, and 0ms live Context Window meter synchronization."
+    }
+  ],
+  "transforms": [
+    {
+      "id": "main-ws-and-flavor",
+      "file": "transforms/main-10-ws-and-flavor.cjs",
+      "target": "cjs",
+      "failOpen": true,
+      "description": "Raises shared app-server WebSocket maxPayload to 1 GiB (Patch M), resolves BUILD_FLAVOR=owl, and adds --print-startup-config fallback."
+    },
+    {
+      "id": "renderer-llm-harness-hooks",
+      "file": "transforms/renderer-10-llm-harness-hooks.cjs",
+      "target": "webview-js",
+      "failOpen": true,
+      "description": "Hooks QueryClient/Scope, Xvtr model transform, custom reasoning efforts, tokenUsageInfo, AppServerManager.sendRequest, and Model Picker options."
+    },
+    {
+      "id": "renderer-ux-and-gates",
+      "file": "transforms/renderer-20-ux-and-gates.cjs",
+      "target": "webview-js",
+      "failOpen": true,
+      "description": "Fail-open UX polish: reconnect conversation cache clear (D), Windows directive path sanitizer (H), Sol Max slider (P), GPT prefix labels (Q), custom Fast tier (R), and Zod automation mode union (Y)."
+    }
+  ]
+}
